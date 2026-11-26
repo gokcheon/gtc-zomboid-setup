@@ -1,9 +1,8 @@
 ﻿@echo off
 chcp 65001 >nul
-@echo off
 setlocal
 set "GTC_DIR=%TEMP%\GTC_Setup"
-set "GTC_BASE=https://raw.githubusercontent.com/gokcheon/gtc-zomboid-setup/main/"
+set "GTC_BASE=https://raw.githubusercontent.com/gokcheon/zomboid-setup/main/"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; New-Item -ItemType Directory -Force -Path $env:GTC_DIR | Out-Null; $w=New-Object Net.WebClient; foreach($f in 'setup.ps1','config.json'){ $w.DownloadFile($env:GTC_BASE+$f, (Join-Path $env:GTC_DIR $f)) }"
 if errorlevel 1 (
   echo.

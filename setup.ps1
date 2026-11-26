@@ -1,4 +1,4 @@
-﻿# GTC Zomboid Setup - 1층: 위치 찾기 + 모음집 구독·다운로드 확인
+﻿# GTC Zomboid Setup v2 - 1층: 창 + ① 위치 찾기 + ② 모드 받기
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -7,34 +7,19 @@ Add-Type -AssemblyName System.Drawing
 $Title   = 'GTC 서버 설치'
 $WorkDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogPath = Join-Path $WorkDir 'setup_log.txt'
-$UiFont  = New-Object System.Drawing.Font('Malgun Gothic', 10)
+$StallMinutes = 10
+$PollSeconds  = 5
 
 function Write-Log([string]$m) {
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
-}
-
-# 메시지 창이 다른 창 뒤로 숨지 않게 하는 보이지 않는 맨 앞 창
-$script:Owner = New-Object System.Windows.Forms.Form
-$script:Owner.TopMost = $true
-$script:Owner.ShowInTaskbar = $false
-$script:Owner.FormBorderStyle = 'None'
-$script:Owner.StartPosition = 'Manual'
-$script:Owner.Location = New-Object System.Drawing.Point(-2000, -2000)
-$script:Owner.Size = New-Object System.Drawing.Size(1, 1)
-$script:Owner.Opacity = 0
-$script:Owner.Show()
-
-function Show-Msg([string]$text, [string]$buttons = 'OK', [string]$icon = 'Information') {
-    return [System.Windows.Forms.MessageBox]::Show($script:Owner, $text, $Title,
-        [System.Windows.Forms.MessageBoxButtons]::$buttons,
-        [System.Windows.Forms.MessageBoxIcon]::$icon)
+    try { Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 } catch { }
 }
 
 function Read-Text([string]$p) {
     return [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
 }
 
+# ---------- ① 위치 찾기 ----------
 function Find-Steam {
     $sp = $null
     $k = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue
@@ -89,6 +74,30 @@ function Find-LastUser([string]$steam) {
     return $null
 }
 
+# ---------- ② 모드 받기 ----------
+function Get-ModIds {
+    $fallback = @($script:Config.workshopItems | ForEach-Object { [string]$_ })
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $body = 'collectioncount=1&publishedfileids%5B0%5D=' + [string]$script:Config.collectionId
+        $r = Invoke-RestMethod -Method Post `
+            -Uri 'https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/' `
+            -Body $body -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 15
+        $d = $r.response.collectiondetails[0]
+        $ids = @($d.children | ForEach-Object { [string]$_.publishedfileid } |
+            Where-Object { $_ -match '^\d+$' } | Select-Object -Unique)
+        if ($ids.Count -gt 0) {
+            Write-Log ("모드 목록: 스팀 모음집에서 {0}개 받음" -f $ids.Count)
+            return [pscustomobject]@{ Ids = $ids; Source = 'steam' }
+        }
+        Write-Log '모드 목록: 스팀 응답에 항목이 없어 예비 목록 사용'
+    }
+    catch {
+        Write-Log ("모드 목록: 스팀 조회 실패, 예비 목록 사용 ({0})" -f $_.Exception.Message)
+    }
+    return [pscustomobject]@{ Ids = $fallback; Source = 'config' }
+}
+
 function Get-Downloaded([string]$wsDir, $ids) {
     $n = 0
     $missing = New-Object System.Collections.Generic.List[string]
@@ -104,108 +113,243 @@ function Get-Downloaded([string]$wsDir, $ids) {
     return [pscustomobject]@{ Count = $n; Missing = $missing }
 }
 
-try {
-    Write-Log '--- 시작 ---'
-    $Config = Get-Content -LiteralPath (Join-Path $WorkDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    $Ids   = @($Config.workshopItems | ForEach-Object { [string]$_ })
-    $Total = $Ids.Count
+# ---------- 창 ----------
+$cText   = [System.Drawing.Color]::FromArgb(30, 30, 30)
+$cSub    = [System.Drawing.Color]::FromArgb(110, 110, 110)
+$cLine   = [System.Drawing.Color]::FromArgb(225, 225, 225)
+$cBlue   = [System.Drawing.Color]::FromArgb(24, 95, 165)
+$cGreen  = [System.Drawing.Color]::FromArgb(59, 109, 17)
+$cRed    = [System.Drawing.Color]::FromArgb(163, 45, 45)
+$fTitle  = New-Object System.Drawing.Font('Malgun Gothic', 10)
+$fTitleB = New-Object System.Drawing.Font('Malgun Gothic', 10, [System.Drawing.FontStyle]::Bold)
+$fSmall  = New-Object System.Drawing.Font('Malgun Gothic', 9)
+$fIcon   = New-Object System.Drawing.Font('Segoe UI Symbol', 11)
 
-    # 창 1: 시작
-    $r = Show-Msg "GTC 서버 설치를 시작합니다.`n약 10~30분 걸리며, 중간에 스팀이 한 번 꺼졌다 켜집니다." 'OKCancel' 'Information'
-    if ($r -ne [System.Windows.Forms.DialogResult]::OK) { Write-Log '시작 창에서 취소'; exit 0 }
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $Title
+$form.Font = $fTitle
+$form.BackColor = [System.Drawing.Color]::White
+$form.ClientSize = New-Object System.Drawing.Size(480, 410)
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'FixedSingle'
+$form.MaximizeBox = $false
+
+function Add-Label($x, $y, $w, $h, $text, $font, $color) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Location = New-Object System.Drawing.Point($x, $y)
+    $l.Size = New-Object System.Drawing.Size($w, $h)
+    $l.Text = $text
+    $l.Font = $font
+    $l.ForeColor = $color
+    $form.Controls.Add($l)
+    return $l
+}
+
+function Add-Line($y) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Location = New-Object System.Drawing.Point(16, $y)
+    $l.Size = New-Object System.Drawing.Size(448, 1)
+    $l.BackColor = $cLine
+    $form.Controls.Add($l)
+}
+
+[void](Add-Label 16 14 448 22 '약 10~30분 걸려요. 중간에 스팀이 한 번 꺼졌다 켜져요.' $fSmall $cSub)
+
+$script:Rows = @{}
+function Add-Row($n, $y, $title, $detailHeight) {
+    Add-Line $y
+    $icon   = Add-Label 16 ($y + 9) 26 24 ([string][char]0x25CB) $fIcon $cSub
+    $ttl    = Add-Label 46 ($y + 9) 418 22 $title $fTitle $cSub
+    $detail = Add-Label 46 ($y + 31) 418 $detailHeight '대기' $fSmall $cSub
+    $script:Rows[$n] = [pscustomobject]@{ Icon = $icon; Title = $ttl; Detail = $detail }
+}
+
+Add-Row 1 44  '1. 스팀·좀보이드 위치 찾기' 18
+Add-Row 2 100 '2. 모드 받기' 36
+Add-Row 3 204 '3. 좀보이드 버디 설치' 18
+Add-Row 4 260 '4. 스팀 실행 옵션 넣기' 18
+Add-Row 5 316 '5. 서버 주소 안내' 18
+Add-Line 372
+
+$bar = New-Object System.Windows.Forms.ProgressBar
+$bar.Location = New-Object System.Drawing.Point(46, 170)
+$bar.Size = New-Object System.Drawing.Size(418, 8)
+$bar.Minimum = 0
+$bar.Maximum = 100
+$bar.Visible = $false
+$form.Controls.Add($bar)
+$countLabel = Add-Label 46 181 418 18 '' $fSmall $cSub
+
+function New-Button($x, $w, $text) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Location = New-Object System.Drawing.Point($x, 378)
+    $b.Size = New-Object System.Drawing.Size($w, 28)
+    $b.Text = $text
+    $b.Font = $fSmall
+    $form.Controls.Add($b)
+    return $b
+}
+$btnLog    = New-Button 16 90 '기록 복사'
+$btnCancel = New-Button 268 80 '취소'
+$btnMain   = New-Button 354 110 '설치 시작'
+
+function Set-Row($n, [string]$state, $detail) {
+    $r = $script:Rows[$n]
+    switch ($state) {
+        'wait' { $r.Icon.Text = [string][char]0x25CB; $r.Icon.ForeColor = $cSub;   $r.Title.Font = $fTitle;  $r.Title.ForeColor = $cSub }
+        'run'  { $r.Icon.Text = [string][char]0x25B6; $r.Icon.ForeColor = $cBlue;  $r.Title.Font = $fTitleB; $r.Title.ForeColor = $cText }
+        'ok'   { $r.Icon.Text = [string][char]0x2714; $r.Icon.ForeColor = $cGreen; $r.Title.Font = $fTitle;  $r.Title.ForeColor = $cText }
+        'fail' { $r.Icon.Text = [string][char]0x2716; $r.Icon.ForeColor = $cRed;   $r.Title.Font = $fTitleB; $r.Title.ForeColor = $cText }
+    }
+    if ($null -ne $detail) { $r.Detail.Text = [string]$detail }
+    if ($state -eq 'fail') { $r.Detail.ForeColor = $cRed } else { $r.Detail.ForeColor = $cSub }
+    $form.Refresh()
+}
+
+function Set-Count($count, $total) {
+    $bar.Visible = $true
+    if ($total -gt 0) { $bar.Value = [int][Math]::Floor(100 * $count / $total) } else { $bar.Value = 0 }
+    $countLabel.Text = ("{0}개 중 {1}개 받음" -f $total, $count)
+}
+
+function Stop-Install([string]$mainText) {
+    $script:Phase = 'idle'
+    $timer.Stop()
+    $btnMain.Enabled = $true
+    $btnMain.Text = $mainText
+}
+
+function Complete-Layer {
+    $timer.Stop()
+    $script:Phase = 'done'
+    Set-Row 2 'ok' ("완료 · 모드 {0}개를 모두 받았어요." -f $script:Total)
+    Set-Row 3 'wait' '다음 판에서 추가돼요.'
+    Set-Row 4 'wait' '다음 판에서 추가돼요.'
+    Set-Row 5 'wait' '다음 판에서 추가돼요.'
+    $btnCancel.Enabled = $false
+    $btnMain.Enabled = $true
+    $btnMain.Text = '닫기'
+    Write-Log ("② 완료: {0}/{1}" -f $script:Total, $script:Total)
+}
+
+function Start-Install {
+    $btnMain.Enabled = $false
+    $btnMain.Text = '설치 중…'
+    $script:Phase = 'running'
 
     # ① 위치 찾기
-    $Steam = Find-Steam
-    $Game  = $null
-    if ($Steam) { $Game = Find-Game $Steam ([string]$Config.appId) }
-    if (-not $Steam -or -not $Game) {
-        Write-Log ("위치 찾기 실패: Steam={0} Game={1}" -f $Steam, ($Game -ne $null))
-        Show-Msg "스팀 또는 좀보이드 설치 위치를 찾지 못했습니다.`n스팀에 로그인한 뒤 좀보이드를 한 번 실행하고 다시 시도하세요." 'OK' 'Error' | Out-Null
-        exit 1
+    Set-Row 1 'run' '찾는 중…'
+    $steam = Find-Steam
+    $game  = $null
+    if ($steam) { $game = Find-Game $steam ([string]$script:Config.appId) }
+    if (-not $steam -or -not $game) {
+        Write-Log ("① 실패: 스팀={0} 좀보이드 찾음={1}" -f $steam, ($null -ne $game))
+        Set-Row 1 'fail' '스팀 또는 좀보이드를 찾지 못했어요. 스팀에 로그인하고 좀보이드를 한 번 실행한 뒤 다시 눌러주세요.'
+        Stop-Install '다시 시도'
+        return
     }
-    $User = Find-LastUser $Steam
-    Write-Log ("스팀 폴더: {0}" -f $Steam)
-    Write-Log ("좀보이드 폴더: {0}" -f $Game.GameDir)
-    Write-Log ("창작마당 폴더: {0}" -f $Game.WorkshopDir)
-    if ($User) { Write-Log ("마지막 로그인 계정 번호: {0}" -f $User.AccountId) } else { Write-Log '마지막 로그인 계정: 찾지 못함' }
+    $script:Game = $game
+    $user = Find-LastUser $steam
+    Write-Log ("① 스팀 폴더: {0}" -f $steam)
+    Write-Log ("① 좀보이드 폴더: {0}" -f $game.GameDir)
+    Write-Log ("① 창작마당 폴더: {0}" -f $game.WorkshopDir)
+    if ($user) { Write-Log ("① 마지막 로그인 계정 번호: {0}" -f $user.AccountId) } else { Write-Log '① 마지막 로그인 계정: 찾지 못함' }
+    Set-Row 1 'ok' '완료'
 
-    # ② 모음집 페이지 열기
-    Start-Process ('steam://url/CommunityFilePage/' + $Config.collectionId)
-    Start-Sleep -Seconds 2
-    Show-Msg "스팀에 GTC 모음집 페이지가 열렸습니다.`n초록색 '모두 구독' 버튼을 누른 뒤 [확인]을 누르세요." 'OK' 'Information' | Out-Null
+    # ② 모드 받기
+    Set-Row 2 'run' '모드 목록을 확인하는 중…'
+    $list = Get-ModIds
+    $script:Ids   = @($list.Ids)
+    $script:Total = $script:Ids.Count
+    if ($script:Total -eq 0) {
+        Write-Log '② 실패: 모드 목록이 비어 있음'
+        Set-Row 2 'fail' '모드 목록을 받지 못했어요. 인터넷 연결을 확인하고 다시 눌러주세요.'
+        Stop-Install '다시 시도'
+        return
+    }
+    $res = Get-Downloaded $game.WorkshopDir $script:Ids
+    Set-Count $res.Count $script:Total
+    Write-Log ("② 시작: {0}/{1} (목록 출처: {2})" -f $res.Count, $script:Total, $list.Source)
+    if ($res.Count -ge $script:Total) { Complete-Layer; return }
 
-    # ② 다운로드 확인 진행 창
-    $script:Cancelled = $false
-    $script:Done = $false
-    $form = New-Object System.Windows.Forms.Form
-    $form.Text = $Title
-    $form.Font = $UiFont
-    $form.ClientSize = New-Object System.Drawing.Size(440, 160)
-    $form.StartPosition = 'CenterScreen'
-    $form.FormBorderStyle = 'FixedDialog'
-    $form.MaximizeBox = $false
-    $form.TopMost = $true
+    Start-Process ('steam://url/CommunityFilePage/' + [string]$script:Config.collectionId)
+    Set-Row 2 'run' "스팀에 열린 모음집 페이지에서 초록색 '모두 구독'을 눌러주세요."
+    $script:LastCount  = $res.Count
+    $script:LastChange = Get-Date
+    $script:Phase = 'waiting'
+    $timer.Start()
+}
 
-    $label = New-Object System.Windows.Forms.Label
-    $label.Location = New-Object System.Drawing.Point(20, 20)
-    $label.Size = New-Object System.Drawing.Size(400, 30)
-    $label.Font = New-Object System.Drawing.Font('Malgun Gothic', 12, [System.Drawing.FontStyle]::Bold)
-    $label.Text = ("모드 받는 중: {0}개 중 0개" -f $Total)
-    $form.Controls.Add($label)
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = $PollSeconds * 1000
+$timer.Add_Tick({
+    if ($script:Phase -ne 'waiting') { return }
+    try {
+        $res = Get-Downloaded $script:Game.WorkshopDir $script:Ids
+        Set-Count $res.Count $script:Total
+        if ($res.Count -ne $script:LastCount) { $script:LastCount = $res.Count; $script:LastChange = Get-Date }
+        if ($res.Count -ge $script:Total) { Complete-Layer; return }
 
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Location = New-Object System.Drawing.Point(20, 58)
-    $hint.Size = New-Object System.Drawing.Size(400, 44)
-    $hint.Text = '진행 상황은 스팀 라이브러리 → 다운로드에서도 볼 수 있습니다.'
-    $form.Controls.Add($hint)
-
-    $cancel = New-Object System.Windows.Forms.Button
-    $cancel.Text = '취소'
-    $cancel.Location = New-Object System.Drawing.Point(330, 112)
-    $cancel.Size = New-Object System.Drawing.Size(90, 32)
-    $cancel.Add_Click({ $script:Cancelled = $true })
-    $form.Controls.Add($cancel)
-    $form.Add_FormClosing({ if (-not $script:Done) { $script:Cancelled = $true } })
-    $form.Show()
-
-    $last = -1
-    $lastChange = Get-Date
-    $res = $null
-    while ($true) {
-        $res = Get-Downloaded $Game.WorkshopDir $Ids
-        $label.Text = ("모드 받는 중: {0}개 중 {1}개" -f $Total, $res.Count)
-        if ($res.Count -ne $last) { $last = $res.Count; $lastChange = Get-Date }
-        if ($res.Count -ge $Total) { break }
-
-        if (((Get-Date) - $lastChange).TotalMinutes -ge 30) {
-            $form.TopMost = $false
-            $a = Show-Msg "다운로드가 멈췄습니다.`n스팀 라이브러리 → 다운로드에서 일시 중지된 항목이 없는지 확인한 뒤 [다시 시도]를 누르세요." 'RetryCancel' 'Warning'
-            $form.TopMost = $true
-            if ($a -eq [System.Windows.Forms.DialogResult]::Cancel) { $script:Cancelled = $true }
-            else { $lastChange = Get-Date }
+        if (((Get-Date) - $script:LastChange).TotalMinutes -ge $StallMinutes) {
+            $timer.Stop()
+            $left = $script:Total - $res.Count
+            Write-Log ("② 멈춤: {0}/{1}, 못 받은 번호: {2}" -f $res.Count, $script:Total, ($res.Missing -join ','))
+            $msg = ("{0}분 동안 모드 {1}개가 받아지지 않았어요.`n`n" -f $StallMinutes, $left) +
+                   "스팀 라이브러리 → 다운로드에서 일시 중지된 항목이 없는지, '모두 구독'을 눌렀는지 확인해 주세요.`n`n" +
+                   "[예] 계속 기다리기`n[아니요] 여기서 멈추기 (같은 파일을 다시 실행하면 이어서 진행돼요)"
+            $a = [System.Windows.Forms.MessageBox]::Show($form, $msg, $Title,
+                [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            if ($a -eq [System.Windows.Forms.DialogResult]::Yes) {
+                $script:LastChange = Get-Date
+                $timer.Start()
+            }
+            else {
+                Set-Row 2 'fail' ("모드 {0}개를 받지 못했어요. [기록 복사]를 눌러 곡천님께 보내주세요." -f $left)
+                Stop-Install '다시 시도'
+            }
         }
-        if ($script:Cancelled) { break }
-
-        for ($i = 0; $i -lt 100; $i++) {
-            [System.Windows.Forms.Application]::DoEvents()
-            if ($script:Cancelled) { break }
-            Start-Sleep -Milliseconds 100
-        }
-        if ($script:Cancelled) { break }
     }
-    $script:Done = $true
-    $form.Close()
-
-    if ($script:Cancelled) {
-        Write-Log ("다운로드 확인 중 취소: {0}/{1}, 못 받은 번호: {2}" -f $res.Count, $Total, ($res.Missing -join ','))
-        exit 0
+    catch {
+        Write-Log ("② 오류: {0}" -f $_.Exception.Message)
+        Set-Row 2 'fail' '확인 중 오류가 났어요. [기록 복사]를 눌러 곡천님께 보내주세요.'
+        Stop-Install '다시 시도'
     }
-    Write-Log ("다운로드 완료: {0}/{1}" -f $res.Count, $Total)
-    Show-Msg ("모드 {0}개를 모두 받았습니다." -f $Total) 'OK' 'Information' | Out-Null
-    exit 0
+})
+
+$btnMain.Add_Click({
+    if ($script:Phase -eq 'done') { $form.Close(); return }
+    try { Start-Install }
+    catch {
+        Write-Log ("오류: {0}" -f $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show($form, "예상하지 못한 오류가 났어요.`n[기록 복사]를 눌러 곡천님께 보내주세요.", $Title,
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        Stop-Install '다시 시도'
+    }
+})
+$btnCancel.Add_Click({ $form.Close() })
+$btnLog.Add_Click({
+    $t = ''
+    if (Test-Path -LiteralPath $LogPath) { $t = Read-Text $LogPath }
+    if ([string]::IsNullOrWhiteSpace($t)) { $t = '기록이 아직 없어요.' }
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($t)
+        $btnLog.Text = '복사됨'
+    }
+    catch { $btnLog.Text = '복사 실패' }
+})
+$form.Add_FormClosing({ $timer.Stop(); Write-Log ("창 닫힘 (상태: {0})" -f $script:Phase) })
+
+# ---------- 시작 ----------
+$script:Phase = 'idle'
+try {
+    Write-Log '--- 시작 (v2 1층) ---'
+    $script:Config = Get-Content -LiteralPath (Join-Path $WorkDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 catch {
-    Write-Log ("오류: {0}" -f $_.Exception.Message)
-    Show-Msg ("예상하지 못한 오류가 발생했습니다.`n아래 기록 파일을 곡천님께 보내주세요.`n{0}" -f $LogPath) 'OK' 'Error' | Out-Null
+    Write-Log ("설정 읽기 실패: {0}" -f $_.Exception.Message)
+    [System.Windows.Forms.MessageBox]::Show("설정 파일을 읽지 못했어요.`n인터넷 연결을 확인하고 GTC_Setup.bat을 다시 실행해 주세요.", $Title,
+        [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     exit 1
 }
+[void]$form.ShowDialog()
+exit 0
